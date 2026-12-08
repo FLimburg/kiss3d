@@ -1,25 +1,29 @@
 //! Display thread: shows frames on the display without blocking the render thread.
 //!
-//! The render thread hands over RGB frames; this thread converts them to the
-//! display's XRGB8888 layout, copies them into a dumb buffer and sets the CRTC.
+//! The render thread hands over the mapped GPU readback buffer itself (4 bytes per pixel,
+//! padded rows); this thread reads it, converts it to the display's XRGB8888 layout where
+//! needed, copies it into a dumb buffer and sets the CRTC. Reading the mapped memory is
+//! the expensive part on a Raspberry Pi 4 (it is uncached), doing it here keeps it, and
+//! the per-pixel work, off the render thread. The readback buffer goes back to the render
+//! thread's pool as soon as the frame is copied.
 
 use super::card::Card;
 use super::error::DrmError;
+use crate::window::MappedReadback;
 use drm::buffer::Buffer;
 use drm::control::dumbbuffer::DumbBuffer;
 use drm::control::{connector, crtc, framebuffer, Device as ControlDevice, Mode};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// A frame to display.
 pub struct DisplayCommand {
-    /// Tightly packed RGB pixels (3 bytes each), rows from top to bottom.
-    pub rgb: Vec<u8>,
-    /// Width of the frame in pixels.
-    pub width: u32,
-    /// Height of the frame in pixels.
-    pub height: u32,
+    /// The mapped frame: 4 bytes per pixel, rows from top to bottom, padded rows, in
+    /// B, G, R, A or R, G, B, A order (see its layout). Dropping it hands the buffer back.
+    pub readback: MappedReadback,
 }
 
 /// Where and how the display thread shows frames.
@@ -29,8 +33,52 @@ pub struct DisplayThreadConfig {
     pub mode: Mode,
 }
 
+/// What the display thread spent its time on, summed over `frames` shown frames.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WorkerTimes {
+    pub frames: u32,
+    /// Waiting for the render thread to send a frame.
+    pub idle: Duration,
+    /// Reading the readback buffer and writing the dumb buffer.
+    pub copy: Duration,
+    /// `set_crtc`.
+    pub set_crtc: Duration,
+}
+
+/// [`WorkerTimes`] shared with the render thread.
+#[derive(Default)]
+struct WorkerStats {
+    frames: AtomicU32,
+    idle_ns: AtomicU64,
+    copy_ns: AtomicU64,
+    set_crtc_ns: AtomicU64,
+}
+
+impl WorkerStats {
+    fn add(&self, idle: Duration, copy: Duration, set_crtc: Duration) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.idle_ns
+            .fetch_add(idle.as_nanos() as u64, Ordering::Relaxed);
+        self.copy_ns
+            .fetch_add(copy.as_nanos() as u64, Ordering::Relaxed);
+        self.set_crtc_ns
+            .fetch_add(set_crtc.as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    /// The sums since the last call.
+    fn take(&self) -> WorkerTimes {
+        WorkerTimes {
+            frames: self.frames.swap(0, Ordering::Relaxed),
+            idle: Duration::from_nanos(self.idle_ns.swap(0, Ordering::Relaxed)),
+            copy: Duration::from_nanos(self.copy_ns.swap(0, Ordering::Relaxed)),
+            set_crtc: Duration::from_nanos(self.set_crtc_ns.swap(0, Ordering::Relaxed)),
+        }
+    }
+}
+
 /// Owns the worker thread that presents frames.
 pub struct DisplayThread {
+    stats: Arc<WorkerStats>,
     /// Bounded channel (capacity 1): the render thread can queue one frame
     /// while the worker presents another, and blocks beyond that.
     sender: Option<SyncSender<DisplayCommand>>,
@@ -67,17 +115,34 @@ impl DisplayThread {
         };
 
         let (sender, receiver) = sync_channel(1);
+        let stats = Arc::new(WorkerStats::default());
+        let worker_stats = Arc::clone(&stats);
 
         let thread_handle = thread::spawn(move || {
-            Self::display_worker(card, config, receiver, front, back, width, saved_crtc);
+            Self::display_worker(
+                card,
+                config,
+                receiver,
+                worker_stats,
+                front,
+                back,
+                width,
+                saved_crtc,
+            );
         });
 
         log::info!("Display thread started with bounded channel (capacity 1)");
 
         Ok(DisplayThread {
+            stats,
             sender: Some(sender),
             thread_handle: Some(thread_handle),
         })
+    }
+
+    /// What the worker did since the last call.
+    pub fn take_stats(&self) -> WorkerTimes {
+        self.stats.take()
     }
 
     /// Queues a frame for display.
@@ -98,6 +163,7 @@ impl DisplayThread {
         card: Card,
         config: DisplayThreadConfig,
         receiver: Receiver<DisplayCommand>,
+        stats: Arc<WorkerStats>,
         mut front: ScanoutBuffer,
         mut back: ScanoutBuffer,
         width: u32,
@@ -125,18 +191,23 @@ impl DisplayThread {
             let Ok(command) = receiver.recv() else {
                 break;
             };
-            idle += wait_start.elapsed();
+            let waited = wait_start.elapsed();
+            idle += waited;
 
             let target = if use_front { &mut front } else { &mut back };
 
             let copy_start = Instant::now();
-            if let Err(e) =
-                Self::copy_to_dumb_buffer(&card, &mut target.dumb_buffer, &command, &mut row)
-            {
+            let copied =
+                Self::copy_to_dumb_buffer(&card, &mut target.dumb_buffer, &command, &mut row);
+            // Hand the readback buffer back right away, the render thread may be waiting
+            // for it.
+            drop(command);
+            if let Err(e) = copied {
                 log::error!("Display worker: failed to copy to dumb buffer: {}", e);
                 continue;
             }
-            copy += copy_start.elapsed();
+            let copy_time = copy_start.elapsed();
+            copy += copy_time;
 
             let set_crtc_start = Instant::now();
             let shown = match card.set_crtc(
@@ -164,11 +235,13 @@ impl DisplayThread {
                     false
                 }
             };
-            set_crtc += set_crtc_start.elapsed();
+            let set_crtc_time = set_crtc_start.elapsed();
+            set_crtc += set_crtc_time;
 
             // Only a buffer that went on screen changes which one is free to write
             // next: after a failure the other buffer is still the one being shown.
             if shown {
+                stats.add(waited, copy_time, set_crtc_time);
                 frames += 1;
                 use_front = !use_front;
             }
@@ -227,48 +300,67 @@ impl DisplayThread {
             .map_dumb_buffer(dumb_buffer)
             .map_err(|e| format!("Failed to map dumb buffer: {}", e))?;
 
-        write_frame(
-            &command.rgb,
-            command.width as usize,
-            command.height as usize,
-            mapping.as_mut(),
-            pitch,
-            row,
-        )
+        let layout = *command.readback.layout();
+        command.readback.with_data(|pixels| {
+            write_frame(
+                pixels,
+                layout.padded_bytes_per_row,
+                layout.bgra,
+                layout.width as usize,
+                layout.height as usize,
+                mapping.as_mut(),
+                pitch,
+                row,
+            )
+        })
     }
 }
 
-/// Converts tightly packed RGB rows to XRGB8888 and writes them into `dst`, whose rows
-/// start `pitch` bytes apart. Padding bytes at the end of a destination row are left
-/// untouched. `row` is a scratch buffer of `width * 4` bytes.
+/// Writes the raw readback rows `src` (4 bytes per pixel, rows `src_stride` bytes apart)
+/// into `dst` as XRGB8888, whose rows start `pitch` bytes apart. Padding bytes at the end
+/// of a destination row are left untouched. `row` is a scratch buffer of `width * 4`
+/// bytes.
+///
+/// Each row is first copied into the cached scratch row `row` in one go: `src` is mapped
+/// GPU memory, uncached on a Raspberry Pi 4, where reading it pixel by pixel is orders of
+/// magnitude slower than a `memcpy`. XRGB8888 is B, G, R, X in memory, the same as a BGRA
+/// readback, so those rows are written unchanged (the X byte is ignored by the display).
+/// RGBA rows swap R and B.
 fn write_frame(
-    rgb: &[u8],
+    src: &[u8],
+    src_stride: usize,
+    bgra: bool,
     width: usize,
     height: usize,
     dst: &mut [u8],
     pitch: usize,
     row: &mut [u8],
 ) -> Result<(), String> {
-    let src_stride = width * 3;
-    let dst_stride = width * 4;
+    let row_bytes = width * 4;
 
-    if rgb.len() != src_stride * height {
+    if src_stride < row_bytes {
         return Err(format!(
-            "Pixel data size mismatch: expected {}, got {}",
-            src_stride * height,
-            rgb.len()
+            "Source row stride {} is smaller than a row of {} bytes",
+            src_stride, row_bytes
         ));
     }
-    if row.len() != dst_stride {
+    if src.len() < src_stride * height {
+        return Err(format!(
+            "Pixel data size mismatch: expected at least {}, got {}",
+            src_stride * height,
+            src.len()
+        ));
+    }
+    if row.len() != row_bytes {
         return Err(format!(
             "Frame width {} does not match the display width",
             width
         ));
     }
-    if pitch < dst_stride {
+    if pitch < row_bytes {
         return Err(format!(
             "Row pitch {} is smaller than a row of {} bytes",
-            pitch, dst_stride
+            pitch, row_bytes
         ));
     }
     if dst.len() < pitch * height {
@@ -280,9 +372,14 @@ fn write_frame(
         ));
     }
 
-    for (y, src_row) in rgb.chunks_exact(src_stride).enumerate() {
-        rgb_to_xrgb_row(src_row, row);
-        dst[y * pitch..y * pitch + dst_stride].copy_from_slice(row);
+    for y in 0..height {
+        let src_row = &src[y * src_stride..y * src_stride + row_bytes];
+        let dst_row = &mut dst[y * pitch..y * pitch + row_bytes];
+        row.copy_from_slice(src_row);
+        if !bgra {
+            rgba_to_xrgb_in_place(row);
+        }
+        dst_row.copy_from_slice(row);
     }
 
     Ok(())
@@ -329,15 +426,12 @@ impl ScanoutBuffer {
     }
 }
 
-/// Expands a row of RGB pixels into XRGB8888 (little-endian memory order B, G, R, X).
-fn rgb_to_xrgb_row(rgb: &[u8], xrgb: &mut [u8]) {
-    let (rgb, _) = rgb.as_chunks::<3>();
-    let (xrgb, _) = xrgb.as_chunks_mut::<4>();
-    for (src, dst) in rgb.iter().zip(xrgb.iter_mut()) {
-        dst[0] = src[2];
-        dst[1] = src[1];
-        dst[2] = src[0];
-        dst[3] = 0xFF;
+/// Converts a row of RGBA pixels into XRGB8888 (little-endian memory order B, G, R, X).
+fn rgba_to_xrgb_in_place(row: &mut [u8]) {
+    let (pixels, _) = row.as_chunks_mut::<4>();
+    for px in pixels {
+        px.swap(0, 2);
+        px[3] = 0xFF;
     }
 }
 
@@ -362,32 +456,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rgb_to_xrgb_row_reorders_channels() {
-        let rgb = [1, 2, 3, 10, 20, 30];
-        let mut xrgb = [0u8; 8];
+    fn rgba_to_xrgb_in_place_reorders_channels() {
+        let mut row = [1, 2, 3, 0, 10, 20, 30, 0];
 
-        rgb_to_xrgb_row(&rgb, &mut xrgb);
+        rgba_to_xrgb_in_place(&mut row);
 
         // B, G, R, X for each pixel.
-        assert_eq!(xrgb, [3, 2, 1, 0xFF, 30, 20, 10, 0xFF]);
+        assert_eq!(row, [3, 2, 1, 0xFF, 30, 20, 10, 0xFF]);
     }
 
     #[test]
-    fn rgb_to_xrgb_row_handles_empty_row() {
-        let mut xrgb: [u8; 0] = [];
-
-        rgb_to_xrgb_row(&[], &mut xrgb);
+    fn rgba_to_xrgb_in_place_handles_empty_row() {
+        rgba_to_xrgb_in_place(&mut []);
     }
 
-    // Two pixels per row, two rows: (1,2,3) (4,5,6) / (7,8,9) (10,11,12).
-    const RGB_2X2: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    // Two pixels per row, two rows, 4 bytes per pixel (B, G, R, A for the BGRA tests).
+    const PIXELS_2X2: [u8; 16] = [
+        1, 2, 3, 9, 4, 5, 6, 9, //
+        7, 8, 9, 9, 10, 11, 12, 9,
+    ];
 
     #[test]
-    fn write_frame_packs_rows_when_pitch_equals_row_size() {
+    fn write_frame_copies_bgra_rows_unchanged() {
         let mut dst = [0u8; 16];
         let mut row = [0u8; 8];
 
-        write_frame(&RGB_2X2, 2, 2, &mut dst, 8, &mut row).unwrap();
+        write_frame(&PIXELS_2X2, 8, true, 2, 2, &mut dst, 8, &mut row).unwrap();
+
+        assert_eq!(dst, PIXELS_2X2);
+    }
+
+    #[test]
+    fn write_frame_swaps_red_and_blue_for_rgba() {
+        let mut dst = [0u8; 16];
+        let mut row = [0u8; 8];
+
+        write_frame(&PIXELS_2X2, 8, false, 2, 2, &mut dst, 8, &mut row).unwrap();
 
         assert_eq!(
             dst,
@@ -396,17 +500,38 @@ mod tests {
     }
 
     #[test]
-    fn write_frame_honors_a_larger_pitch_and_keeps_padding() {
-        // Rows start 12 bytes apart; the last 4 bytes of each row are padding.
+    fn write_frame_skips_source_padding_and_keeps_destination_padding() {
+        // Source rows start 12 bytes apart (4 padding bytes), destination rows 12 bytes
+        // apart as well, with different padding contents.
+        let src = [
+            1, 2, 3, 9, 4, 5, 6, 9, 0xEE, 0xEE, 0xEE, 0xEE, //
+            7, 8, 9, 9, 10, 11, 12, 9, 0xEE, 0xEE, 0xEE, 0xEE,
+        ];
         let mut dst = [0xAAu8; 24];
         let mut row = [0u8; 8];
 
-        write_frame(&RGB_2X2, 2, 2, &mut dst, 12, &mut row).unwrap();
+        write_frame(&src, 12, true, 2, 2, &mut dst, 12, &mut row).unwrap();
 
-        assert_eq!(&dst[0..8], [3, 2, 1, 0xFF, 6, 5, 4, 0xFF]);
+        assert_eq!(&dst[0..8], &PIXELS_2X2[0..8]);
         assert_eq!(&dst[8..12], [0xAA; 4]);
-        assert_eq!(&dst[12..20], [9, 8, 7, 0xFF, 12, 11, 10, 0xFF]);
+        assert_eq!(&dst[12..20], &PIXELS_2X2[8..16]);
         assert_eq!(&dst[20..24], [0xAA; 4]);
+    }
+
+    #[test]
+    fn write_frame_rejects_a_source_missing_the_padding_of_the_last_row() {
+        // 12 byte stride, but the last row ends right after its pixels.
+        let src = [
+            1, 2, 3, 9, 4, 5, 6, 9, 0xEE, 0xEE, 0xEE, 0xEE, //
+            7, 8, 9, 9, 10, 11, 12, 9,
+        ];
+        let mut dst = [0u8; 16];
+        let mut row = [0u8; 8];
+
+        let err = write_frame(&src, 12, true, 2, 2, &mut dst, 8, &mut row).unwrap_err();
+
+        // The readback buffer always holds `stride * height` bytes, a shorter one is a bug.
+        assert!(err.contains("size mismatch"), "{}", err);
     }
 
     #[test]
@@ -414,10 +539,20 @@ mod tests {
         let mut dst = [0u8; 16];
         let mut row = [0u8; 8];
 
-        let err = write_frame(&RGB_2X2[..11], 2, 2, &mut dst, 8, &mut row).unwrap_err();
+        let err = write_frame(&PIXELS_2X2[..15], 8, true, 2, 2, &mut dst, 8, &mut row).unwrap_err();
 
         assert!(err.contains("size mismatch"), "{}", err);
         assert_eq!(dst, [0u8; 16], "nothing may be written on error");
+    }
+
+    #[test]
+    fn write_frame_rejects_a_source_stride_smaller_than_a_row() {
+        let mut dst = [0u8; 16];
+        let mut row = [0u8; 8];
+
+        let err = write_frame(&PIXELS_2X2, 4, true, 2, 2, &mut dst, 8, &mut row).unwrap_err();
+
+        assert!(err.contains("stride"), "{}", err);
     }
 
     #[test]
@@ -425,7 +560,7 @@ mod tests {
         let mut dst = [0u8; 16];
         let mut row = [0u8; 4];
 
-        let err = write_frame(&RGB_2X2, 2, 2, &mut dst, 8, &mut row).unwrap_err();
+        let err = write_frame(&PIXELS_2X2, 8, true, 2, 2, &mut dst, 8, &mut row).unwrap_err();
 
         assert!(err.contains("width"), "{}", err);
     }
@@ -435,7 +570,7 @@ mod tests {
         let mut dst = [0u8; 16];
         let mut row = [0u8; 8];
 
-        let err = write_frame(&RGB_2X2, 2, 2, &mut dst, 4, &mut row).unwrap_err();
+        let err = write_frame(&PIXELS_2X2, 8, true, 2, 2, &mut dst, 4, &mut row).unwrap_err();
 
         assert!(err.contains("pitch"), "{}", err);
     }
@@ -445,7 +580,7 @@ mod tests {
         let mut dst = [0u8; 15];
         let mut row = [0u8; 8];
 
-        let err = write_frame(&RGB_2X2, 2, 2, &mut dst, 8, &mut row).unwrap_err();
+        let err = write_frame(&PIXELS_2X2, 8, true, 2, 2, &mut dst, 8, &mut row).unwrap_err();
 
         assert!(err.contains("too small"), "{}", err);
     }

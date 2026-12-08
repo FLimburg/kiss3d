@@ -184,8 +184,12 @@ mod tests {
         SkinnedMesh2d::new(verts, faces, bones)
     }
 
+    /// The renderer keeps one global GPU context, so the tests that use it run one at a time.
+    static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn all_shaders_instantiate() {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::pollster::block_on(async {
             if !adapter_available().await {
                 eprintln!("shader-validity test: no GPU adapter found, skipping");
@@ -387,6 +391,63 @@ mod tests {
             eprintln!("exhaustive: built {built} object-material variants");
             let err = scope.pop().await;
             assert!(err.is_none(), "shader validation error: {:?}", err);
+        });
+    }
+
+    /// The lean HDR resolve (used for tonemap `None` with neutral settings) must give the
+    /// image of the full resolve shader, which a tiny gamma change forces.
+    #[test]
+    fn lean_resolve_matches_the_full_resolve() {
+        use crate::post_processing::Tonemap;
+
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::pollster::block_on(async {
+            if !adapter_available().await {
+                eprintln!("lean resolve test: no GPU adapter found, skipping");
+                return;
+            }
+            let mut surface = OffscreenSurface::new(96, 64).await;
+            surface.set_tonemap(Tonemap::None);
+            surface.set_bloom_enabled(false);
+            assert!(surface.window().hdr_settings().is_plain_resolve());
+
+            let mut scene = SceneNode3d::empty();
+            scene
+                .add_light(Light::point(80.0))
+                .set_position(Vec3::new(4.0, 6.0, 8.0));
+            scene
+                .add_sphere(1.0)
+                .set_color(Color::new(0.9, 0.3, 0.2, 1.0));
+            let mut cam = OrbitCamera3d::new(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO);
+
+            surface.render_3d(&mut scene, &mut cam).await;
+            let lean = surface.snap_image();
+
+            // Below one 8-bit step, but no longer "plain": the full shader runs.
+            surface.window_mut().hdr_settings_mut().color_grading.gamma = 1.0001;
+            assert!(!surface.window().hdr_settings().is_plain_resolve());
+            surface.render_3d(&mut scene, &mut cam).await;
+            let full = surface.snap_image();
+
+            assert_eq!(lean.dimensions(), full.dimensions());
+            let lit = lean.as_raw().iter().filter(|v| **v > 8).count();
+            assert!(
+                lit > 100,
+                "the scene should be visible, {} bright values",
+                lit
+            );
+            let max_diff = lean
+                .as_raw()
+                .iter()
+                .zip(full.as_raw())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            assert!(
+                max_diff <= 1,
+                "lean and full resolve differ by {}",
+                max_diff
+            );
         });
     }
 }

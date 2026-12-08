@@ -128,6 +128,23 @@ pub struct HdrSettings {
     pub auto_exposure_key: f32,
 }
 
+impl HdrSettings {
+    /// Whether the resolve pass would only clamp the scene and gamma-encode it: tonemap
+    /// operator `None`, exposure 1, neutral color grading and no auto-exposure (bloom is
+    /// checked by the caller). The renderer then uses a cheaper shader.
+    pub(crate) fn is_plain_resolve(&self) -> bool {
+        let g = &self.color_grading;
+        self.tonemap == Tonemap::None
+            && !self.auto_exposure
+            && self.exposure == 1.0
+            && g.white_balance == [1.0, 1.0, 1.0]
+            && g.saturation == 1.0
+            && g.contrast == 1.0
+            && g.gamma == 1.0
+            && g.hue == 0.0
+    }
+}
+
 impl Default for HdrSettings {
     fn default() -> Self {
         HdrSettings {
@@ -270,6 +287,10 @@ pub struct HdrPipeline {
     upsample_pipeline: wgpu::RenderPipeline,
     tonemap_layout: wgpu::BindGroupLayout,
     tonemap_pipeline: wgpu::RenderPipeline,
+    // Cheaper resolve for neutral settings, see `HdrSettings::is_plain_resolve`.
+    lean_layout: wgpu::BindGroupLayout,
+    lean_pipeline: wgpu::RenderPipeline,
+    lean_uniform: wgpu::Buffer,
 
     // Tony McMapface 48³ display-transform LUT (sampled by the tonemap pass).
     _tony_lut_texture: wgpu::Texture,
@@ -591,6 +612,84 @@ impl HdrPipeline {
             cache: None,
         });
 
+        // Lean resolve: the scene texture and one uniform, see `hdr_resolve_lean.wgsl`.
+        let lean_layout = ctxt.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hdr_resolve_lean_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let lean_shader = ctxt.create_shader_module(
+            Some("hdr_resolve_lean_shader"),
+            include_str!("../builtin/hdr_resolve_lean.wgsl"),
+        );
+        let lean_pipeline_layout = ctxt.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hdr_resolve_lean_pipeline_layout"),
+            bind_group_layouts: &[Some(&lean_layout)],
+            immediate_size: 0,
+        });
+        let lean_pipeline = ctxt.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hdr_resolve_lean_pipeline"),
+            layout: Some(&lean_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &lean_shader,
+                entry_point: Some("vs_main"),
+                buffers: std::slice::from_ref(&vertex_layout),
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &lean_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: output_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState {
+                count: 1,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview_mask: None,
+            cache: None,
+        });
+        let lean_uniform = ctxt.create_buffer_simple(
+            Some("hdr_resolve_lean_uniform"),
+            std::mem::size_of::<[f32; 4]>() as u64,
+            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        );
+
         // OIT composite: reads the accum + revealage targets and blends the resolved
         // transparent color over the opaque HDR scene (SrcAlpha / OneMinusSrcAlpha,
         // with the fragment's alpha = 1 - revealage).
@@ -840,6 +939,9 @@ impl HdrPipeline {
             upsample_pipeline,
             tonemap_layout,
             tonemap_pipeline,
+            lean_layout,
+            lean_pipeline,
+            lean_uniform,
             _tony_lut_texture: tony_lut,
             tony_lut_view,
             tony_sampler,
@@ -1532,6 +1634,59 @@ impl HdrPipeline {
         write_index
     }
 
+    /// The resolve for [`HdrSettings::is_plain_resolve`] settings, one texture read and no
+    /// color math besides the gamma encoding. The output has the size of the film.
+    fn resolve_lean(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        output_view: &wgpu::TextureView,
+        force_opaque: bool,
+        gpu: &mut crate::renderer::timings::GpuTimer,
+    ) {
+        let ctxt = Context::get();
+
+        let flags: [f32; 4] = [if force_opaque { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        ctxt.write_buffer(&self.lean_uniform, 0, bytemuck::bytes_of(&flags));
+
+        let bind_group = ctxt.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("hdr_resolve_lean_bind_group"),
+            layout: &self.lean_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.lean_uniform.as_entire_binding(),
+                },
+            ],
+        });
+
+        let tonemap_ts = gpu.render_scope("tonemap");
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("hdr_resolve_lean_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    // Every pixel is written, so the old contents are not loaded.
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: tonemap_ts,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.lean_pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.draw(0..4, 0..1);
+    }
+
     /// `force_opaque` writes alpha = 1.0 to the output instead of forwarding the
     /// HDR scene's alpha. Set it for on-screen window surfaces (a browser
     /// composites the canvas against the page using its alpha, so a sub-1.0 alpha
@@ -1548,6 +1703,10 @@ impl HdrPipeline {
         let ctxt = Context::get();
 
         let bloom_enabled = self.settings.bloom_enabled && self.settings.bloom_intensity > 0.0;
+        if !bloom_enabled && self.settings.is_plain_resolve() {
+            self.resolve_lean(encoder, output_view, force_opaque, gpu);
+            return;
+        }
         if bloom_enabled {
             self.run_bloom(encoder, gpu);
         }
@@ -1653,5 +1812,41 @@ impl HdrPipeline {
         pass.set_bind_group(0, &bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw(0..4, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain() -> HdrSettings {
+        HdrSettings {
+            tonemap: Tonemap::None,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn neutral_settings_with_tonemap_none_resolve_plainly() {
+        assert!(plain().is_plain_resolve());
+    }
+
+    #[test]
+    fn any_tonemap_exposure_or_grading_change_needs_the_full_resolve() {
+        let changes: [fn(&mut HdrSettings); 8] = [
+            |s| s.tonemap = Tonemap::Reinhard,
+            |s| s.exposure = 1.5,
+            |s| s.auto_exposure = true,
+            |s| s.color_grading.white_balance = [1.0, 0.9, 1.0],
+            |s| s.color_grading.saturation = 1.1,
+            |s| s.color_grading.contrast = 0.9,
+            |s| s.color_grading.gamma = 1.1,
+            |s| s.color_grading.hue = 0.1,
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut settings = plain();
+            change(&mut settings);
+            assert!(!settings.is_plain_resolve(), "change {}", i);
+        }
     }
 }

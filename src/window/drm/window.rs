@@ -2,7 +2,7 @@
 
 use super::card::Card;
 use super::device;
-use super::display_thread::{DisplayCommand, DisplayThread, DisplayThreadConfig};
+use super::display_thread::{DisplayCommand, DisplayThread, DisplayThreadConfig, WorkerTimes};
 use super::error::DrmError;
 use super::kms::DisplayConfig;
 use crate::camera::{Camera2d, Camera3d};
@@ -12,6 +12,7 @@ use crate::renderer::Renderer3d;
 use crate::scene::{SceneNode2d, SceneNode3d};
 use crate::window::{CanvasSetup, NumSamples, Window};
 use std::ops::{Deref, DerefMut};
+use std::time::{Duration, Instant};
 
 /// A [`Window`] rendered off-screen and shown on a display through DRM/KMS.
 ///
@@ -57,6 +58,25 @@ pub struct DrmWindow {
     // Declared first so the display thread stops before the window releases the GPU.
     display: DisplayThread,
     window: Window,
+    timings: DrmTimings,
+}
+
+/// Where the render thread spent its time per frame, summed over `frames`, plus what the
+/// display thread did meanwhile. See [`DrmWindow::take_timings`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DrmTimings {
+    pub frames: u32,
+    /// Rendering the scene: encoding and submitting the GPU commands.
+    pub render: Duration,
+    /// Waiting for the previous frame's readback to finish on the GPU.
+    pub finish: Duration,
+    /// Handing the frame to the display thread, which blocks while that is busy.
+    pub send: Duration,
+    /// Starting the next readback, which waits when the display thread holds every
+    /// staging buffer.
+    pub begin: Duration,
+    /// The display thread's own times.
+    pub worker: WorkerTimes,
 }
 
 impl DrmWindow {
@@ -114,7 +134,11 @@ impl DrmWindow {
             display_config.height,
         )?;
 
-        Ok(DrmWindow { display, window })
+        Ok(DrmWindow {
+            display,
+            window,
+            timings: DrmTimings::default(),
+        })
     }
 
     /// Sends the previously rendered frame to the display and starts the readback
@@ -128,15 +152,33 @@ impl DrmWindow {
     pub fn present(&mut self) -> Result<(), DrmError> {
         // The readback started after the previous frame has had a frame of GPU work
         // to complete, so finishing it does not stall.
-        if let Some(frame) = self.window.snap_finish() {
-            self.display.send_frame(DisplayCommand {
-                width: frame.width(),
-                height: frame.height(),
-                rgb: frame.into_raw(),
-            })?;
+        //
+        // The mapped buffer is passed on as it is: reading it, and converting it, cost
+        // more than the GPU work on a Raspberry Pi 4 (its mapped memory is uncached), so
+        // the display thread does that while this one renders the next frame.
+        let start = Instant::now();
+        let readback = self.window.snap_finish_mapped();
+        let finished = Instant::now();
+        if let Some(readback) = readback {
+            self.display.send_frame(DisplayCommand { readback })?;
         }
+        let sent = Instant::now();
         self.window.snap_begin();
+        let begun = Instant::now();
+
+        self.timings.frames += 1;
+        self.timings.finish += finished - start;
+        self.timings.send += sent - finished;
+        self.timings.begin += begun - sent;
         Ok(())
+    }
+
+    /// The time spent in each stage since the last call, to find what limits the frame
+    /// rate. Frames that did not go through [`present`](Self::present) are not counted.
+    pub fn take_timings(&mut self) -> DrmTimings {
+        let mut timings = std::mem::take(&mut self.timings);
+        timings.worker = self.display.take_stats();
+        timings
     }
 
     /// Presents the frame and combines the result with the window's own `running` state.
@@ -152,13 +194,17 @@ impl DrmWindow {
 
     /// Renders a 3D scene, then presents it. See [`Window::render_3d`].
     pub async fn render_3d(&mut self, scene: &mut SceneNode3d, camera: &mut impl Camera3d) -> bool {
+        let start = Instant::now();
         let running = self.window.render_3d(scene, camera).await;
+        self.timings.render += start.elapsed();
         self.present_and_report(running)
     }
 
     /// Renders a 2D scene, then presents it. See [`Window::render_2d`].
     pub async fn render_2d(&mut self, scene: &mut SceneNode2d, camera: &mut impl Camera2d) -> bool {
+        let start = Instant::now();
         let running = self.window.render_2d(scene, camera).await;
+        self.timings.render += start.elapsed();
         self.present_and_report(running)
     }
 
@@ -172,6 +218,7 @@ impl DrmWindow {
         renderer: Option<&mut dyn Renderer3d>,
         post_processing: Option<&mut dyn PostProcessingEffect>,
     ) -> bool {
+        let start = Instant::now();
         let running = self
             .window
             .render(
@@ -183,6 +230,7 @@ impl DrmWindow {
                 post_processing,
             )
             .await;
+        self.timings.render += start.elapsed();
         self.present_and_report(running)
     }
 }

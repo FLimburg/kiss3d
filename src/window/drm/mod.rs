@@ -11,5 +11,6 @@ mod error;
 mod kms;
 mod window;
 
+pub use display_thread::WorkerTimes;
 pub use error::DrmError;
-pub use window::DrmWindow;
+pub use window::{DrmTimings, DrmWindow};

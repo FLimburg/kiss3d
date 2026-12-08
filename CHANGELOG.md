@@ -3,6 +3,8 @@
 ## New Features
 
 - `drm` feature (Linux only): `DrmWindow` renders through a headless `Window` and shows the frames on a display through DRM/KMS, without a window system (e.g. a console-only Raspberry Pi). Input is not supported yet. `DrmWindow::new_auto()` selects the first `/dev/dri/card*` that can drive a display. See the `drm_cube` example.
+- `Window::snap_finish_raw` / `WgpuCanvas::finish_read_pixels_raw` complete a pipelined readback without converting it: one memcpy of the staging buffer, returned with its layout (`RawReadback`: padded rows, top to bottom, BGRA or RGBA). `Window::snap_finish_mapped` / `WgpuCanvas::finish_read_pixels_mapped` copy nothing: the returned `MappedReadback` reads the frame straight from the mapped staging buffer, from any thread, and hands the buffer back to a small pool when dropped. `DrmWindow` passes it to its display thread, so the slow read of the uncached mapped memory (about 11 ms per 1024x600 frame on a Raspberry Pi 4) no longer blocks rendering.
+- Faster rendering on small GPUs: with tonemap `None`, exposure 1, neutral color grading, no bloom and no auto-exposure, the HDR resolve pass uses a lean shader (same image up to float rounding). Offscreen and headless windows also read frames back straight from their output texture, which saves a full-frame GPU copy and a queue submission per frame (`WgpuCanvas::set_readback_source`).
 
 # v0.47.0
 

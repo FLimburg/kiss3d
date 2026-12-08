@@ -2,7 +2,7 @@
 
 use image::{imageops, ImageBuffer, Rgb};
 
-use super::Window;
+use super::{MappedReadback, RawReadback, Window};
 
 impl Window {
     /// Captures the current framebuffer as raw RGB pixel data.
@@ -96,5 +96,26 @@ impl Window {
         let img = ImageBuffer::from_vec(width, height, buf)
             .expect("readback buffer was not big enough for image");
         Some(imageops::flip_vertical(&img))
+    }
+
+    /// Like [`Self::snap_finish`], but skips the conversion to an image: `out`
+    /// receives the readback bytes as the GPU wrote them (4 bytes per pixel,
+    /// rows top to bottom, padded rows), and the returned [`RawReadback`]
+    /// describes that layout. `None` when no capture is in flight. Much cheaper
+    /// than `snap_finish` for consumers that can read the layout themselves.
+    pub fn snap_finish_raw(&self, out: &mut Vec<u8>) -> Option<RawReadback> {
+        self.canvas.finish_read_pixels_raw(out)
+    }
+
+    /// Like [`Self::snap_finish_raw`], but copies nothing: the returned
+    /// [`MappedReadback`] reads the frame straight from the mapped staging buffer
+    /// (from any thread) and hands the buffer back when dropped. `None` when no
+    /// capture is in flight.
+    ///
+    /// Use it to move the read, slow on devices with uncached mapped memory, to
+    /// another thread. A few captures can be outstanding at once, `snap_begin`
+    /// waits when the consumer holds all of them.
+    pub fn snap_finish_mapped(&self) -> Option<MappedReadback> {
+        self.canvas.finish_read_pixels_mapped()
     }
 }

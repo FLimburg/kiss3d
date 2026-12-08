@@ -7,6 +7,7 @@ use std::sync::Arc;
 use crate::context::Context;
 use crate::event::{Action, Key, Modifiers, MouseButton, TouchAction, WindowEvent};
 use crate::window::canvas::CanvasSetup;
+use crate::window::staging_pool::{StagingPool, Taken};
 use image::{GenericImage, Pixel};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
 use winit::application::ApplicationHandler;
@@ -243,6 +244,73 @@ pub(crate) fn collect_window_event(window_id: winit::window::WindowId, event: Wi
     }
 }
 
+/// Layout of the bytes returned by `WgpuCanvas::finish_read_pixels_raw`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RawReadback {
+    /// Width of the image in pixels.
+    pub width: u32,
+    /// Height of the image in pixels.
+    pub height: u32,
+    /// Distance in bytes between the starts of two rows. At least `width * 4`; the
+    /// bytes after the pixels of a row are padding.
+    pub padded_bytes_per_row: usize,
+    /// Channel order of the 4 bytes per pixel: `true` for B, G, R, A and `false`
+    /// for R, G, B, A. Rows run from top to bottom.
+    pub bgra: bool,
+}
+
+/// Staging buffers for pipelined readback: one being copied into by the GPU, one queued
+/// and one read by a consumer.
+const STAGING_POOL_SIZE: usize = 3;
+
+/// How long `begin_read_pixels` waits for a consumer to give a staging buffer back
+/// before it allocates another one.
+const STAGING_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A finished readback that is still mapped, see `WgpuCanvas::finish_read_pixels_mapped`.
+///
+/// Nothing is copied: the bytes are read straight from the staging buffer, from any thread.
+/// Dropping it unmaps the buffer and hands it back to the canvas for the next readback.
+pub struct MappedReadback {
+    buffer: Option<wgpu::Buffer>,
+    layout: RawReadback,
+    /// Bytes of the mapped range that belong to the frame.
+    len: usize,
+    give_back: std::sync::mpsc::Sender<wgpu::Buffer>,
+}
+
+impl MappedReadback {
+    /// Layout of the bytes passed to [`Self::with_data`].
+    pub fn layout(&self) -> &RawReadback {
+        &self.layout
+    }
+
+    /// Calls `f` with the frame bytes as the GPU wrote them: rows top to bottom,
+    /// `padded_bytes_per_row` bytes apart.
+    ///
+    /// The memory can be uncached, so read it in large sequential chunks (a `memcpy` of a
+    /// row) and not byte by byte.
+    pub fn with_data<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let buffer = self.buffer.as_ref().expect("buffer is only taken on drop");
+        // The view is dropped before this returns, `unmap` needs that.
+        let view = buffer
+            .slice(..self.len as u64)
+            .get_mapped_range()
+            .expect("staging buffer is mapped");
+        f(&view)
+    }
+}
+
+impl Drop for MappedReadback {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            buffer.unmap();
+            // The canvas may be gone already, then the buffer is simply freed.
+            let _ = self.give_back.send(buffer);
+        }
+    }
+}
+
 /// A GPU→CPU pixel readback still in flight (see `WgpuCanvas::begin_read_pixels`).
 struct PendingSnap {
     buffer: wgpu::Buffer,
@@ -275,9 +343,13 @@ pub struct WgpuCanvas {
     sample_count: u32,
     /// Texture for reading back pixels (for screenshots)
     readback_texture: wgpu::Texture,
-    /// Staging buffer reused across `read_pixels` calls, grown on demand, so
+    /// Staging buffers reused across `read_pixels` calls, grown on demand, so
     /// per-frame capture doesn't allocate (and free) a GPU buffer every call.
-    screenshot_staging: RefCell<Option<wgpu::Buffer>>,
+    /// More than one is needed while a consumer still reads a [`MappedReadback`].
+    screenshot_staging: RefCell<StagingPool<wgpu::Buffer>>,
+    /// Texture that holds the last frame and is read instead of `readback_texture`, set by
+    /// `set_readback_source`. Saves a full-frame copy per frame for offscreen rendering.
+    readback_source: RefCell<Option<wgpu::Texture>>,
     /// Readback started by `begin_read_pixels`, completed by `finish_read_pixels`.
     snap_pending: RefCell<Option<PendingSnap>>,
     /// Pending events from web callbacks (WASM only)
@@ -917,7 +989,8 @@ impl WgpuCanvas {
             msaa_view,
             sample_count,
             readback_texture,
-            screenshot_staging: RefCell::new(None),
+            screenshot_staging: RefCell::new(StagingPool::new(STAGING_POOL_SIZE)),
+            readback_source: RefCell::new(None),
             snap_pending: RefCell::new(None),
             #[cfg(target_arch = "wasm32")]
             pending_events,
@@ -1031,7 +1104,8 @@ impl WgpuCanvas {
             msaa_view,
             sample_count,
             readback_texture,
-            screenshot_staging: RefCell::new(None),
+            screenshot_staging: RefCell::new(StagingPool::new(STAGING_POOL_SIZE)),
+            readback_source: RefCell::new(None),
             snap_pending: RefCell::new(None),
             #[cfg(target_arch = "wasm32")]
             pending_events: Rc::new(RefCell::new(Vec::new())),
@@ -1103,6 +1177,8 @@ impl WgpuCanvas {
 
         self.readback_texture =
             Self::create_readback_texture(&ctxt.device, width, height, self.surface_config.format);
+        // A source set by `set_readback_source` has the old size; the next render sets a new one.
+        *self.readback_source.borrow_mut() = None;
     }
 
     /// Changes the MSAA sample count, recreating the size-dependent attachments
@@ -1531,6 +1607,8 @@ impl WgpuCanvas {
     /// an offscreen texture rather than a surface, makes its frame available
     /// to `snap`/`snap_rect`.
     pub fn copy_texture_to_readback(&self, src: &wgpu::Texture) {
+        // The copy is what the readback reads from now on
+        *self.readback_source.borrow_mut() = None;
         let ctxt = Context::get();
         let mut encoder = ctxt.create_command_encoder(Some("readback_copy_encoder"));
 
@@ -1555,6 +1633,17 @@ impl WgpuCanvas {
         );
 
         ctxt.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Reads the next readback straight from `src`, without copying it into the readback
+    /// texture first. Use it when `src` keeps the frame until the next frame is rendered,
+    /// like the output texture of an offscreen window: a readback started after the render,
+    /// as `snap_begin` does, is queued before the next render, so it sees this frame.
+    ///
+    /// `src` must have `COPY_SRC` usage and the same size and format as the surface. A later
+    /// [`copy_texture_to_readback`](Self::copy_texture_to_readback) replaces it.
+    pub fn set_readback_source(&self, src: &wgpu::Texture) {
+        *self.readback_source.borrow_mut() = Some(src.clone());
     }
 
     /// Presents the current frame.
@@ -1597,10 +1686,13 @@ impl WgpuCanvas {
         // Reuse the cached staging buffer when it is large enough; (re)create
         // it otherwise. Capturing every frame (video export) then allocates
         // exactly once instead of once per call.
-        let mut staging_slot = self.screenshot_staging.borrow_mut();
-        let staging_buffer = match staging_slot.take() {
-            Some(buffer) if buffer.size() >= buffer_size as u64 => buffer,
-            _ => ctxt.create_buffer(&wgpu::BufferDescriptor {
+        let taken = self
+            .screenshot_staging
+            .borrow_mut()
+            .take(|buffer| buffer.size() >= buffer_size as u64, STAGING_WAIT);
+        let staging_buffer = match taken {
+            Taken::Reuse(buffer) => buffer,
+            Taken::CreateNew => ctxt.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("screenshot_staging_buffer"),
                 size: buffer_size as u64,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
@@ -1608,12 +1700,13 @@ impl WgpuCanvas {
             }),
         };
 
-        // Copy from readback texture to staging buffer
+        // Copy from the readback texture (or its source) to staging buffer
         let mut encoder = ctxt.create_command_encoder(Some("screenshot_copy_encoder"));
+        let source = self.readback_source.borrow();
 
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: &self.readback_texture,
+                texture: source.as_ref().unwrap_or(&self.readback_texture),
                 mip_level: 0,
                 origin: wgpu::Origin3d {
                     x: x as u32,
@@ -1663,6 +1756,90 @@ impl WgpuCanvas {
     /// flight. Blocks only until the copy's submission completes — a no-op
     /// when a frame of GPU work has been submitted since the `begin`.
     pub fn finish_read_pixels(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+        self.with_finished_readback(|data, layout| {
+            let width = layout.width as usize;
+            let height = layout.height as usize;
+            let bytes_per_pixel = 4; // RGBA or BGRA
+            let unpadded_bytes_per_row = width * bytes_per_pixel;
+
+            // Convert from BGRA/RGBA to RGB and handle row padding
+            let rgb_size = width * height * 3;
+            out.clear();
+            out.reserve(rgb_size);
+
+            // wgpu has origin at top-left, but we want bottom-left origin for OpenGL compatibility
+            // So we read rows in reverse order.
+            //
+            // The mapped range is uncached (write-combined) memory: scalar reads
+            // from it run at ~10 MB/s. memcpy each row into a cached local buffer
+            // first, then convert — orders of magnitude faster than indexing the
+            // mapped slice per byte.
+            let mut row_buf = vec![0u8; unpadded_bytes_per_row];
+            for row in (0..height).rev() {
+                let row_start = row * layout.padded_bytes_per_row;
+                row_buf.copy_from_slice(&data[row_start..row_start + unpadded_bytes_per_row]);
+                for px in row_buf.chunks_exact(bytes_per_pixel) {
+                    if layout.bgra {
+                        out.extend_from_slice(&[px[2], px[1], px[0]]);
+                    } else {
+                        out.extend_from_slice(&[px[0], px[1], px[2]]);
+                    }
+                }
+            }
+
+            (layout.width, layout.height)
+        })
+    }
+
+    /// Like [`Self::finish_read_pixels`], but without any conversion: `out`
+    /// receives the staging buffer bytes as the GPU wrote them, one memcpy of
+    /// the whole mapped range. Rows are top to bottom, 4 bytes per pixel in the
+    /// surface's channel order, `padded_bytes_per_row` bytes apart (the last
+    /// bytes of each row are padding). The returned [`RawReadback`] describes
+    /// that layout. Returns `None` (and leaves `out` untouched) when no
+    /// readback is in flight.
+    ///
+    /// Use it when the consumer can read that layout itself: the per-pixel
+    /// RGB conversion and row reversal of `finish_read_pixels` cost a few
+    /// milliseconds per 1024x600 frame on a Raspberry Pi 4.
+    pub fn finish_read_pixels_raw(&self, out: &mut Vec<u8>) -> Option<RawReadback> {
+        self.with_finished_readback(|data, layout| {
+            // The mapped range can be larger than needed when the cached
+            // staging buffer was created for a bigger readback.
+            let len = layout.padded_bytes_per_row * layout.height as usize;
+            // Resizing only when needed keeps a reused buffer from being zeroed each frame.
+            if out.len() != len {
+                out.resize(len, 0);
+            }
+            out.copy_from_slice(&data[..len]);
+            *layout
+        })
+    }
+
+    /// Like [`Self::finish_read_pixels_raw`], but copies nothing: the returned
+    /// [`MappedReadback`] gives access to the mapped staging buffer, from any thread,
+    /// and hands the buffer back when dropped. Returns `None` when no readback is in
+    /// flight.
+    ///
+    /// This waits only for the GPU. On a device whose mapped memory is uncached (a
+    /// Raspberry Pi 4) reading it is slow, so a consumer on another thread keeps that cost
+    /// off the render thread. The canvas needs another staging buffer for the next readback
+    /// meanwhile, it waits when the consumer holds too many.
+    pub fn finish_read_pixels_mapped(&self) -> Option<MappedReadback> {
+        let (buffer, layout) = self.wait_for_readback()?;
+        let len = layout.padded_bytes_per_row * layout.height as usize;
+        Some(MappedReadback {
+            buffer: Some(buffer),
+            layout,
+            len,
+            give_back: self.screenshot_staging.borrow().return_handle(),
+        })
+    }
+
+    /// Waits for the readback started by [`Self::begin_read_pixels`] and returns its
+    /// mapped staging buffer with the layout of the bytes in it. `None` when no readback
+    /// is in flight.
+    fn wait_for_readback(&self) -> Option<(wgpu::Buffer, RawReadback)> {
         let PendingSnap {
             buffer: staging_buffer,
             rx,
@@ -1681,8 +1858,23 @@ impl WgpuCanvas {
         });
         rx.recv().unwrap().unwrap();
 
-        let bytes_per_pixel = 4; // RGBA or BGRA
-        let unpadded_bytes_per_row = width * bytes_per_pixel;
+        let layout = RawReadback {
+            width: width as u32,
+            height: height as u32,
+            padded_bytes_per_row,
+            bgra: matches!(
+                self.surface_config.format,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+            ),
+        };
+        Some((staging_buffer, layout))
+    }
+
+    /// Waits for the readback started by [`Self::begin_read_pixels`], calls `f`
+    /// with the mapped staging bytes and their layout, then unmaps the buffer
+    /// and keeps it for the next readback. `None` when no readback is in flight.
+    fn with_finished_readback<R>(&self, f: impl FnOnce(&[u8], &RawReadback) -> R) -> Option<R> {
+        let (staging_buffer, layout) = self.wait_for_readback()?;
 
         // Read the data
         let buffer_slice = staging_buffer.slice(..);
@@ -1690,42 +1882,14 @@ impl WgpuCanvas {
             .get_mapped_range()
             .expect("staging buffer is mapped");
 
-        // Convert from BGRA/RGBA to RGB and handle row padding
-        let rgb_size = width * height * 3;
-        out.clear();
-        out.reserve(rgb_size);
-
-        let is_bgra = matches!(
-            self.surface_config.format,
-            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
-        );
-
-        // wgpu has origin at top-left, but we want bottom-left origin for OpenGL compatibility
-        // So we read rows in reverse order.
-        //
-        // The mapped range is uncached (write-combined) memory: scalar reads
-        // from it run at ~10 MB/s. memcpy each row into a cached local buffer
-        // first, then convert — orders of magnitude faster than indexing the
-        // mapped slice per byte.
-        let mut row_buf = vec![0u8; unpadded_bytes_per_row];
-        for row in (0..height).rev() {
-            let row_start = row * padded_bytes_per_row;
-            row_buf.copy_from_slice(&data[row_start..row_start + unpadded_bytes_per_row]);
-            for px in row_buf.chunks_exact(bytes_per_pixel) {
-                if is_bgra {
-                    out.extend_from_slice(&[px[2], px[1], px[0]]);
-                } else {
-                    out.extend_from_slice(&[px[0], px[1], px[2]]);
-                }
-            }
-        }
+        let result = f(&data, &layout);
 
         drop(data);
         staging_buffer.unmap();
-        // Return the buffer to the cache so the next `begin_read_pixels`
+        // Return the buffer to the pool so the next `begin_read_pixels`
         // (or blocking `read_pixels`) reuses it instead of allocating.
-        *self.screenshot_staging.borrow_mut() = Some(staging_buffer);
-        Some((width as u32, height as u32))
+        self.screenshot_staging.borrow_mut().give(staging_buffer);
+        Some(result)
     }
 
     /// Gets the depth texture view for rendering.

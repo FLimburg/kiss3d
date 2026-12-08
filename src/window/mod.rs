@@ -17,13 +17,14 @@ mod offscreen;
 mod recording;
 mod rendering;
 mod screenshot;
+mod staging_pool;
 mod wgpu_canvas;
 mod window;
 mod window_cache;
 
 pub use canvas::{Canvas, CanvasSetup, NumSamples};
 #[cfg(all(feature = "drm", target_os = "linux"))]
-pub use drm::{DrmError, DrmWindow};
+pub use drm::{DrmError, DrmTimings, DrmWindow, WorkerTimes};
 #[cfg(feature = "egui")]
 pub use inspector::{Inspector, InspectorTab};
 #[cfg(target_os = "ios")]
@@ -33,6 +34,6 @@ pub use offscreen::OffscreenSurface;
 pub use recording::RecordingConfig;
 #[cfg(target_os = "android")]
 pub use wgpu_canvas::init_android;
-pub use wgpu_canvas::WgpuCanvas;
+pub use wgpu_canvas::{MappedReadback, RawReadback, WgpuCanvas};
 pub use window::Window;
 pub(crate) use window_cache::WINDOW_CACHE;

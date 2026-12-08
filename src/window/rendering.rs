@@ -1257,8 +1257,10 @@ impl Window {
             );
         }
 
-        // Copy the rendered image into the readback texture so `snap`,
-        // `snap_rect` and recording can read it back.
+        // Make the rendered image readable for `snap`, `snap_rect` and recording: a visible
+        // window copies its surface texture into the readback texture, an offscreen one is
+        // read from its output texture directly (no copy, which is a full-frame GPU copy
+        // and a separate queue submission less per frame).
         match &frame {
             Some(frame) => self.canvas.copy_frame_to_readback(frame),
             None => {
@@ -1269,7 +1271,7 @@ impl Window {
                     .color_texture()
                     .expect("offscreen render target is never the screen")
                     .clone();
-                self.canvas.copy_texture_to_readback(&color);
+                self.canvas.set_readback_source(&color);
             }
         }
 
@@ -1518,7 +1520,7 @@ impl Window {
                     .color_texture()
                     .expect("offscreen render target is never the screen")
                     .clone();
-                self.canvas.copy_texture_to_readback(&color);
+                self.canvas.set_readback_source(&color);
             }
         }
 

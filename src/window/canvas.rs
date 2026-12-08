@@ -1,7 +1,7 @@
 use std::sync::mpsc::Sender;
 
 use crate::event::{Action, Key, MouseButton, WindowEvent};
-use crate::window::WgpuCanvas;
+use crate::window::{MappedReadback, RawReadback, WgpuCanvas};
 use image::{GenericImage, Pixel};
 use winit::window::WindowAttributes;
 
@@ -247,6 +247,12 @@ impl Canvas {
         self.canvas.copy_texture_to_readback(src)
     }
 
+    /// Reads the next readback straight from `src` instead of the readback texture,
+    /// saving a copy. See `WgpuCanvas::set_readback_source`.
+    pub fn set_readback_source(&self, src: &wgpu::Texture) {
+        self.canvas.set_readback_source(src)
+    }
+
     /// Reads pixels from the readback texture into the provided buffer.
     /// Returns RGB data (3 bytes per pixel).
     pub fn read_pixels(&self, out: &mut Vec<u8>, x: usize, y: usize, width: usize, height: usize) {
@@ -263,5 +269,17 @@ impl Canvas {
     /// the captured `(width, height)`, or `None` when none is in flight.
     pub fn finish_read_pixels(&self, out: &mut Vec<u8>) -> Option<(u32, u32)> {
         self.canvas.finish_read_pixels(out)
+    }
+
+    /// Like [`Self::finish_read_pixels`], but returns the unconverted staging
+    /// bytes and their layout. See `WgpuCanvas::finish_read_pixels_raw`.
+    pub fn finish_read_pixels_raw(&self, out: &mut Vec<u8>) -> Option<RawReadback> {
+        self.canvas.finish_read_pixels_raw(out)
+    }
+
+    /// Like [`Self::finish_read_pixels_raw`], but copies nothing and returns the
+    /// mapped staging buffer. See `WgpuCanvas::finish_read_pixels_mapped`.
+    pub fn finish_read_pixels_mapped(&self) -> Option<MappedReadback> {
+        self.canvas.finish_read_pixels_mapped()
     }
 }
