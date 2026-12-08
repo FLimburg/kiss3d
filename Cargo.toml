@@ -33,6 +33,10 @@ path = "src/lib.rs"
 name = "drm_cube"
 required-features = ["drm"]
 
+[[example]]
+name = "drm_benchmark"
+required-features = ["drm"]
+
 [features]
 # `rfd` powers the inspector's native "Open…" image dialogs (unused on wasm, which
 # falls back to a path text field).
