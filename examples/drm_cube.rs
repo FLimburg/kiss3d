@@ -36,6 +36,20 @@ async fn main() {
         .set_position(Vec3::new(0.0, 2.0, -2.0));
 
     let mut c = scene.add_cube(1.0, 1.0, 1.0).set_color(RED);
+
+    // Switches to find where the GPU time goes (set to 1 to enable):
+    // - DRM_TONEMAP_NONE: tonemap `None` and no bloom, so the lean HDR resolve runs.
+    // - DRM_NO_CUBE: hide the cube, leaving only the per-frame full-screen passes.
+    let flag = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+    if flag("DRM_TONEMAP_NONE") {
+        window.set_tonemap(kiss3d::post_processing::Tonemap::None);
+        window.set_bloom_enabled(false);
+        println!("tonemap None, bloom off (lean resolve)");
+    }
+    if flag("DRM_NO_CUBE") {
+        c.set_visible(false);
+        println!("cube hidden");
+    }
     let rot = Quat::from_axis_angle(Vec3::Y, 0.014);
 
     let start = Instant::now();
@@ -46,6 +60,10 @@ async fn main() {
         let now = Instant::now();
         if now - report_start >= Duration::from_secs(2) {
             print_report(&window.take_timings(), now - report_start);
+            // GPU time per render pass of the last frame (needs timestamp queries).
+            if let Some(gpu) = window.render_timings() {
+                println!("  last frame: {}", gpu);
+            }
             report_start = now;
         }
         if run_for.is_some_and(|limit| now - start >= limit) {
