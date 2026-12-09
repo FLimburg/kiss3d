@@ -39,6 +39,18 @@ use std::time::{Duration, Instant};
 /// light (about 11 FPS); with `set_shadows_enabled(false)` the same scene runs at about
 /// 30 FPS. Turn shadows off there.
 ///
+/// Rendering and display run on separate threads, so neither keeps a CPU core fully busy
+/// and the `ondemand` cpufreq governor may lower the CPU clock (on a Pi 4, from 1.5 GHz to
+/// 800-900 MHz). The slower CPU then costs more frame time than the threading saves. For
+/// the best frame rate, and for benchmarks, use the `performance` governor:
+///
+/// ```text
+/// echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
+/// ```
+///
+/// In the `drm_cube` scene at 1024x600 this gave about 29 FPS against about 27 FPS with
+/// `ondemand`.
+///
 /// # Example
 /// ```no_run
 /// use kiss3d::prelude::*;
